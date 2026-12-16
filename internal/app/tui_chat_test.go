@@ -182,6 +182,22 @@ func TestChatUsesAvailableTerminalHeight(t *testing.T) {
 	}
 }
 
+func TestLiveHeaderFitsTerminal(t *testing.T) {
+	for _, width := range []int{40, 80, 120} {
+		m := newToolTestModel()
+		m.cfg = pricedTestConfig("")
+		m.memoryName = strings.Repeat("session-", 12)
+		m.messages = []message{{Role: "user", Content: strings.Repeat("line\n", 80)}}
+		m = updateModel(m, tea.WindowSizeMsg{Width: width, Height: 24})
+		m = updateModel(m, taskUpdate{ID: "task", Status: "timeout"})
+		m = updateModel(m, usageEvent{Model: m.cfg.ModelReference(), Usage: tokenUsage{Input: 890, Output: 100}})
+		view := m.View()
+		if !strings.Contains(view, "89.0%") || !strings.Contains(view, "1 timeout") || lipgloss.Height(view) != 24 || lipgloss.Width(view) > width || !m.viewport.AtBottom() {
+			t.Fatalf("%dx24: %s", width, view)
+		}
+	}
+}
+
 func TestMouseReportingIsOptIn(t *testing.T) {
 	m := tuiModel{textarea: textarea.New(), viewport: viewport.New(60, 10)}
 	m.viewport.SetContent(strings.Repeat("chat line\n", 100))

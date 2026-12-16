@@ -105,28 +105,53 @@ func clipArgs(s string, limit int) string {
 }
 
 func (m tuiModel) chatHeader() []string {
-	header := []string{
-		headStyle.Render("hanoi TUI"),
-		hintStyle.Render("Enter send · Esc Esc stop · ↑/↓ history · Ctrl+↑↓ scroll · Ctrl+T trace · Ctrl+S tasks · /help"),
-		hintStyle.Render("model: " + m.cfg.ModelReference()),
-	}
-	header = append(header, hintStyle.Render(m.usage.summary(m.cfg)))
-	if len(m.tasks) > 0 {
-		header = append(header, hintStyle.Render(tuiStatusText(m.taskSummary(), max(1, m.width-appStyle.GetHorizontalFrameSize()))))
-	}
+	width := max(1, m.width-appStyle.GetHorizontalFrameSize())
+	title := botStyle.Render("▂▄▆") + headStyle.Render(" HANOI") + "  " + tuiStatusText(m.cfg.ModelReference(), width)
+	mode := "select"
 	if m.mouseEnabled {
-		header[0] += hintStyle.Render(" · mouse scroll on (Ctrl+G: select text)")
-	} else {
-		header[0] += hintStyle.Render(" · text selection (Ctrl+G: mouse scroll)")
+		mode = "scroll"
 	}
+	keys := "Ctrl+G " + mode + " · Ctrl+T trace · Ctrl+S tasks"
+	if m.loading {
+		keys = "Esc Esc stop · " + keys
+	}
+	if gap := width - ansi.StringWidth(title) - ansi.StringWidth(keys); gap >= 2 {
+		title += strings.Repeat(" ", gap) + hintStyle.Render(keys)
+	} else if m.loading {
+		title = ansi.Truncate(title, max(1, width-14), "…") + "  Esc Esc stop"
+	}
+	header := []string{ansi.Truncate(title, width, "…")}
+	var metadata []string
 	if m.memoryName != "" {
-		header = append(header, hintStyle.Render("session: "+m.memoryName))
-	}
-	if m.system != "" {
-		header = append(header, hintStyle.Render(tuiStatusText("system: "+m.system, max(20, m.width-6))))
+		metadata = append(metadata, "session: "+m.memoryName)
 	}
 	if m.cfg.AgentInstructionsPath != "" {
-		header = append(header, hintStyle.Render(tuiStatusText("instructions: "+m.cfg.AgentInstructionsPath, max(20, m.width-6))))
+		metadata = append(metadata, "instructions: "+m.cfg.AgentInstructionsPath)
+	}
+	if m.system != "" {
+		metadata = append(metadata, "system: "+m.system)
+	}
+	if len(metadata) != 0 {
+		header = append(header, hintStyle.Render(tuiStatusText(strings.Join(metadata, " · "), width)))
+	}
+	metrics := m.usage.metrics(m.cfg)
+	contextStyle := botStyle
+	if size := m.cfg.SelectedModel().ContextWindow; size > 0 && m.usage.LastModel == m.cfg.ModelReference() && float64(m.usage.LastInput) >= .85*float64(size) {
+		contextStyle = warnStyle
+	}
+	metrics[0] = contextStyle.Render(metrics[0])
+	row := metrics[0]
+	for _, metric := range metrics[1:] {
+		if ansi.StringWidth(row)+3+ansi.StringWidth(metric) > width {
+			header = append(header, row)
+			row = metric
+		} else {
+			row += " · " + metric
+		}
+	}
+	header = append(header, row)
+	if len(m.tasks) > 0 {
+		header = append(header, headStyle.Render(tuiStatusText(m.taskSummary(), width)))
 	}
 	if m.traceOpen {
 		header = append(header, headStyle.Render("Hanoi Trace · Ctrl+T / Esc returns to chat"))
@@ -150,8 +175,13 @@ func (m tuiModel) taskSummary() string {
 	for _, task := range m.tasks {
 		counts[task.Status]++
 	}
-	return fmt.Sprintf("tasks: %d · Ctrl+S details · %d running · %d queued · %d done · %d failed · %d cancelled",
-		len(m.tasks), counts["running"], counts["queued"], counts["done"], counts["failed"], counts["cancelled"])
+	parts := []string{fmt.Sprintf("tasks: %d", len(m.tasks))}
+	for _, status := range []string{"timeout", "failed", "running", "queued", "done", "cancelled"} {
+		if n := counts[status]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, status))
+		}
+	}
+	return strings.Join(append(parts, "Ctrl+S details"), " · ")
 }
 
 func (m tuiModel) taskDetails() string {
@@ -170,7 +200,16 @@ func (m tuiModel) taskDetails() string {
 		if task.Reason != "" {
 			line += " · " + task.Reason
 		}
-		details = append(details, tuiDisplayText(line))
+		style := botStyle
+		switch task.Status {
+		case "failed":
+			style = errStyle
+		case "timeout", "cancelled":
+			style = warnStyle
+		case "done":
+			style = userStyle
+		}
+		details = append(details, style.Render("● ")+tuiDisplayText(line))
 	}
 	return strings.Join(details, "\n\n")
 }
@@ -195,12 +234,16 @@ func (m *tuiModel) toggleTasks() {
 }
 
 func (m *tuiModel) resizeChat() {
+	follow := !m.userScrolled && m.viewport.AtBottom()
 	boxWidth := max(1, m.width-appStyle.GetHorizontalFrameSize()-boxStyle.GetHorizontalBorderSize())
 	m.textarea.SetWidth(max(1, boxWidth-boxStyle.GetHorizontalPadding()))
 	m.viewport.Width = max(1, boxWidth-boxStyle.GetHorizontalPadding()-2)
 	// An empty body occupies one line; replace it with all remaining rows.
 	chromeHeight := lipgloss.Height(m.renderChatLayout("")) - 1
 	m.viewport.Height = max(1, m.height-chromeHeight)
+	if follow {
+		m.viewport.GotoBottom()
+	}
 }
 
 func (m *tuiModel) refreshChat() {
@@ -216,7 +259,7 @@ func (m *tuiModel) refreshChat() {
 		body += "\n\n" + botStyle.Render("assistant") + "\n" + m.streamRendered
 	}
 	if body == "" {
-		body = hintStyle.Render("No messages yet.")
+		body = headStyle.Render("Start a conversation") + "\n\n/models    Choose a model\n/sessions  Resume a chat\n/help      Commands and shortcuts"
 	}
 	m.viewport.SetContent(ansi.Hardwrap(body, max(1, m.viewport.Width), true))
 	if follow {

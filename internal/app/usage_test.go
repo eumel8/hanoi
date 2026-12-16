@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,42 @@ func TestUsageAcrossResponsesAndChatStreams(t *testing.T) {
 				t.Fatalf("unexpected usage: %+v (%s)", usage, usage.summary(cfg))
 			}
 		})
+	}
+}
+
+func TestUsageStreamSnapshotsAndPricing(t *testing.T) {
+	cfg := pricedTestConfig("")
+	var usage sessionUsage
+	cfg.OnUsage = func(e usageEvent) { usage.add(e, cfg) }
+	stream := `data: {"usage":{"prompt_tokens":900}}
+data: {"usage":{"completion_tokens":1}}
+data: {"usage":{"completion_tokens":3}}
+data: {"usage":{"cost":0.000003}}
+data: [DONE]
+`
+	if _, err := handleStreamWithUsage(strings.NewReader(stream), nil, cfg.recordUsage); err != nil {
+		t.Fatal(err)
+	}
+	if usage.Input != 900 || usage.Output != 3 || !strings.Contains(usage.summary(cfg), "90.0%") || !strings.Contains(usage.summary(cfg), "$0.000003") {
+		t.Fatalf("split stream: %s", usage.summary(cfg))
+	}
+	for _, tc := range []struct {
+		rates string
+		want  float64
+	}{
+		{`{"input":2,"output":4,"cachedInput":0.5}`, .00165},
+		{`{"input":0,"output":0}`, 0},
+	} {
+		var model appconfig.Model
+		if err := json.Unmarshal([]byte(tc.rates), &model.Cost); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Providers["test"].Models["demo"] = model
+		usage = sessionUsage{}
+		cfg.recordUsage(tokenUsage{InputResponses: 1000, OutputResponses: 100, InputDetails: inputDetails{Cached: 500}})
+		if !usage.Priced || usage.Cost != tc.want || usage.Input != 1000 {
+			t.Fatalf("%s: %+v", tc.rates, usage)
+		}
 	}
 }
 

@@ -179,7 +179,7 @@ type tuiModel struct {
 }
 
 var (
-	appStyle = lipgloss.NewStyle().Padding(1, 2)
+	appStyle = lipgloss.NewStyle().Padding(0, 2)
 	// Keep the status readable even with a custom terminal palette or an
 	// inaccurate background detection: inherit the default text color.
 	headStyle     = lipgloss.NewStyle().Bold(true)
@@ -188,7 +188,7 @@ var (
 	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#b91c1c", Dark: "#fca5a5"})
 	hintStyle     = lipgloss.NewStyle()
 	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#854d0e", Dark: "#fde047"})
-	boxStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
+	boxStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.AdaptiveColor{Light: "#64748b", Dark: "#64748b"}).Padding(0, 1)
 	streamProgram *tea.Program
 )
 
@@ -296,8 +296,20 @@ func Run(version string) error {
 	}
 	messages = appendMessage(messages, sessionSystem(messages, cfg.SystemPrompt), message{Role: "user", Content: prompt})
 
+	usage := loadSessionUsage(*memory)
+	previousUsage := usage
+	if *memory != "" {
+		cfg.OnUsage = func(event usageEvent) { usage.add(event, cfg) }
+	}
 	assistantText, err := sendChat(cfg, messages, *stream)
 	if err != nil {
+		if usage != previousUsage {
+			archive, readErr := readMemoryArchive(*memory)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				return errors.Join(err, readErr)
+			}
+			return errors.Join(err, saveMemoryWithUsage(*memory, archive.Messages, usage))
+		}
 		return err
 	}
 	if !*stream {
@@ -306,7 +318,7 @@ func Run(version string) error {
 
 	if *memory != "" {
 		messages = append(messages, datedMessage(message{Role: "assistant", Content: assistantText}))
-		if err := saveMemory(*memory, messages); err != nil {
+		if err := saveMemoryWithUsage(*memory, messages, usage); err != nil {
 			return fmt.Errorf("save memory: %w", err)
 		}
 	}
@@ -331,7 +343,7 @@ func runTUI(cfg config, memoryName string) error {
 	ta.Focus()
 	ta.SetHeight(4)
 	ta.ShowLineNumbers = false
-	ta.Prompt = "│ "
+	ta.Prompt = "› "
 	ta.CharLimit = 0
 	configureTextareaColors(&ta)
 
@@ -398,6 +410,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.discoveryInfo = "Model discovery: " + msg.err.Error() + ". Press r to retry."
 		} else {
 			m.cfg = m.cfg.withDiscoveredModels(msg.models)
+			m.resizeChat()
 			m.providerCursor = 0
 			m.discoveryInfo = fmt.Sprintf("%d available Copilot models. Press r to refresh.", len(msg.models))
 		}
@@ -414,12 +427,14 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tasks = make(map[string]taskUpdate)
 		}
 		m.tasks[msg.ID] = msg
+		m.resizeChat()
 		if m.tasksOpen {
 			m.refreshChat()
 		}
 		return m, nil
 	case usageEvent:
 		m.usage.add(msg, m.cfg)
+		m.resizeChat()
 		if m.memoryName != "" {
 			if err := saveMemoryWithUsage(m.memoryName, m.messages, m.usage); err != nil {
 				m.err = fmt.Sprintf("save session usage: %v", err)
@@ -791,7 +806,10 @@ func (m tuiModel) View() string {
 // headers and both framed boxes, is included in the viewport height budget.
 func (m tuiModel) renderChatLayout(body string) string {
 	header := m.chatHeader()
-	status := hintStyle.Render("ready")
+	status := userStyle.Render("● ready")
+	if m.width >= 60 {
+		status += hintStyle.Render("   Enter send · Alt+Enter newline · /help")
+	}
 	if m.loading {
 		activity := m.activity
 		if activity == "" {
@@ -814,13 +832,17 @@ func (m tuiModel) renderChatLayout(body string) string {
 		}
 	}
 
+	input := boxStyle.BorderForeground(botStyle.GetForeground())
+	if m.err != "" {
+		input = input.BorderForeground(errStyle.GetForeground())
+	} else if m.loading {
+		input = boxStyle
+	}
 	content := strings.Join([]string{
 		strings.Join(header, "\n"),
-		"",
 		boxStyle.Width(max(1, m.width-6)).Render(body),
-		"",
 		status,
-		boxStyle.Width(max(1, m.width-6)).Render(m.textarea.View()),
+		input.Width(max(1, m.width-6)).Render(m.textarea.View()),
 	}, "\n")
 
 	return appStyle.Render(content)
@@ -940,6 +962,7 @@ func (m tuiModel) handleSlashCommand(input string) (tea.Model, tea.Cmd) {
 			}
 			m.memoryName = name
 		}
+		m.resizeChat()
 		if err := saveMemoryWithUsage(m.memoryName, m.messages, m.usage); err != nil {
 			m.err = fmt.Sprintf("save memory: %v", err)
 			return m, nil
@@ -955,6 +978,7 @@ func (m tuiModel) handleSlashCommand(input string) (tea.Model, tea.Cmd) {
 			m.err = err.Error()
 		} else {
 			m.cfg, m.err = cfg, ""
+			m.resizeChat()
 		}
 		m.textarea.SetValue("")
 		return m, nil
@@ -1263,7 +1287,7 @@ func requestModel(cfg config, messages []message, stream bool, onChunk func(stri
 		return requestResponse(cfg, messages, availableTools(cfg), stream, onChunk)
 	}
 	request := chatRequest{Model: cfg.Model, Messages: messages, Tools: availableTools(cfg), Stream: stream}
-	if stream && cfg.Provider != "github-copilot" {
+	if stream {
 		request.StreamOptions = &struct {
 			IncludeUsage bool `json:"include_usage"`
 		}{true}
@@ -1285,6 +1309,11 @@ func requestModelAttempt(cfg config, request chatRequest, onChunk func(string)) 
 		body, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
 			return msg, fmt.Errorf("api error (%s)", resp.Status)
+		}
+		if request.StreamOptions != nil && (resp.StatusCode == 400 || resp.StatusCode == 422) && bytes.Contains(body, []byte("stream_options")) {
+			resp.Body.Close()
+			request.StreamOptions = nil
+			return requestModelAttempt(cfg, request, onChunk)
 		}
 		if request.ReasoningEffort == "" && len(request.Tools) > 0 && requiresToolReasoningNone(resp.StatusCode, body) {
 			resp.Body.Close()
@@ -1386,9 +1415,7 @@ func handleStreamWithUsage(body io.Reader, onChunk func(string), onUsage func(to
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return message{}, fmt.Errorf("decode stream chunk: %w", err)
 		}
-		if in, out := chunk.Usage.counts(); in != 0 || out != 0 {
-			usage = chunk.Usage
-		}
+		usage.mergeSnapshot(chunk.Usage)
 		if len(chunk.Choices) == 0 {
 			continue
 		}
@@ -1512,6 +1539,7 @@ func availableTools(cfg config) []tool {
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
+						"timeout": map[string]any{"type": "integer", "minimum": 1, "maximum": 600000, "description": "Override the default 30 seconds in milliseconds for long commands."},
 						"command": map[string]any{
 							"type":        "string",
 							"description": "The bash command to execute locally.",
@@ -1543,6 +1571,15 @@ func executeToolCalls(calls []toolCall, cfg config) ([]message, error) {
 	toolMessages := make([]message, 0, len(calls))
 	for _, call := range calls {
 		if err := cfg.context().Err(); err != nil {
+			if cfg.OnTask != nil && call.Function.Name == "task" {
+				var args struct{ Description string }
+				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+				status := "cancelled"
+				if errors.Is(err, context.DeadlineExceeded) {
+					status = "timeout"
+				}
+				cfg.OnTask(taskUpdate{ID: call.ID, Description: args.Description, Status: status, Reason: err.Error()})
+			}
 			return nil, err
 		}
 		if call.Type != "function" {
@@ -1563,9 +1600,7 @@ func executeToolCalls(calls []toolCall, cfg config) ([]message, error) {
 		case "memory_search", "memory_read":
 			output, err = callMemoryTool(cfg.context(), call.Function.Name, call.Function.Arguments)
 		case "bash":
-			ctx, cancel := context.WithTimeout(cfg.context(), 30*time.Second)
-			output, err = tools.RunBashContext(ctx, call.Function.Arguments)
-			cancel()
+			output, err = tools.RunBashContext(cfg.context(), call.Function.Arguments)
 		default:
 			output, err = cfg.MCP.CallContext(cfg.context(), call.Function.Name, call.Function.Arguments)
 		}
@@ -1585,6 +1620,8 @@ func executeToolCalls(calls []toolCall, cfg config) ([]message, error) {
 			event.Status, event.Error = "error", err.Error()
 			if errors.Is(err, context.DeadlineExceeded) {
 				event.Status = "timeout"
+			} else if errors.Is(err, context.Canceled) {
+				event.Status = "cancelled"
 			}
 		}
 		if call.Function.Name == "bash" {

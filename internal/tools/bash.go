@@ -11,17 +11,16 @@ import (
 	"time"
 )
 
-// RunBash executes a JSON-encoded command with the default 30-second timeout.
+// RunBash executes a JSON-encoded command with the default tool deadline.
 func RunBash(rawArgs string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return RunBashContext(ctx, rawArgs)
+	return RunBashContext(context.Background(), rawArgs)
 }
 
 // RunBashContext executes a JSON-encoded command in the tool working directory.
 func RunBashContext(ctx context.Context, rawArgs string) (string, error) {
 	var args struct {
 		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
 	}
 	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 		return "", fmt.Errorf("decode bash arguments: %w", err)
@@ -32,7 +31,16 @@ func RunBashContext(ctx context.Context, rawArgs string) (string, error) {
 	if err := os.MkdirAll(WorkDir(), 0o700); err != nil {
 		return "", fmt.Errorf("create tool working directory: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "bash", "-lc", args.Command)
+	if args.Timeout < 0 || args.Timeout > 600000 {
+		return "", fmt.Errorf("bash timeout must be between 1 and 600000 milliseconds")
+	}
+	if args.Timeout == 0 {
+		args.Timeout = 30000
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(args.Timeout)*time.Millisecond)
+	defer cancel()
+	// Login profiles may prompt, acquire locks or print unrelated output.
+	cmd := exec.CommandContext(ctx, "bash", "-c", args.Command)
 	configureBashProcess(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Dir = WorkDir()
@@ -43,8 +51,8 @@ func RunBashContext(ctx context.Context, rawArgs string) (string, error) {
 	if captureErr != nil {
 		return "", captureErr
 	}
-	if ctx.Err() != nil {
-		return output, fmt.Errorf("bash command stopped: %w; use a narrower command or search only the saved tool-results directory", ctx.Err())
+	if err != nil && ctx.Err() != nil {
+		return output, fmt.Errorf("bash command stopped: %w", ctx.Err())
 	}
 	return output, err
 }

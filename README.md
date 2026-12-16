@@ -27,7 +27,7 @@ Basic AI harness in Go.
 ## Security and Cyber Gym usage
 
 > **Warning:** Hanoi intentionally lets the model execute local commands via
-> `bash -lc` without per-command user approval. It intentionally provides no
+> `bash -c` without per-command user approval. It intentionally provides no
 > application-level file-access permission gate or workspace confinement.
 > These are features for a trusted, operator-controlled Cyber Gym, not a secure
 > sandbox for untrusted model output.
@@ -120,17 +120,22 @@ and the header shows each task's status. Subagents have separate conversations,
 share the working directory and cannot start further subagents. Stopping a turn
 also cancels its subagents.
 Task counts occupy one line in the TUI; press `Ctrl+S` to open the scrollable
-task list (or `Esc` to close it). Failed tasks show the underlying error there,
-including an explicit message when a subagent reaches its five-minute limit.
+task list (or `Esc` to close it). Timeouts, cancellations and other failures
+have separate statuses. Each subagent has a five-minute budget by default.
+Set `timeout` in milliseconds on the model or in the provider's `options`
+to override it (model takes priority). The budget starts when the task runs.
 
 The TUI shows the last main-agent input token count against the configured
 `contextWindow`, plus accumulated input/output tokens including subagents.
 For configured models, set `contextWindow` and `cost.input`/`cost.output` in
 `hanoi.json` as shown in `hanoi.json.example`; costs are USD per million tokens.
-Usage comes from provider responses and is saved with the session. A `?` means
-the provider omitted usage or the model's context window/pricing is unknown;
-cost is shown only when all recorded usage has configured pricing. The context
-count is the previous request's reported input, not a prediction for the next.
+Optional `cost.cachedInput` prices cached prompt tokens separately. Explicit
+zero rates for both input and output indicate free inference. A numeric
+`usage.cost` from the provider takes precedence (assumed USD). CLI `-memory`
+and TUI sessions save usage. `?` means unknown; `partial` indicates a subtotal.
+Copilot model discovery supplies context limits when available unless overridden
+locally. The percentage uses the last main request's reported input, not a
+prediction for the next. The context indicator changes color at 85%.
 
 If the provider explicitly rejects a model request for exceeding its context
 limit, Hanoi asks the model to summarize older, complete conversation turns
@@ -138,7 +143,7 @@ without tools, then retries the request (at most three compactions). The latest
 user request and any pending tool call/results stay together; the saved session
 history is not rewritten. If even the current request or the summary cannot fit,
 Hanoi reports the error. Other API errors do not trigger compaction. This also
-applies to subagents, within their five-minute task timeout.
+applies to subagents, within their task timeout.
 
 OpenAI `gpt-6-astra` and `gpt-6.1-sol` require the Responses API for function
 calling. Hanoi automatically uses `/v1/responses` for these models on
@@ -157,7 +162,7 @@ environment-only configuration.
 
 ### Windows: install Bash
 
-Hanoi's built-in tool runs commands using `bash -lc`. **Bash must be installed
+Hanoi's built-in tool runs commands using `bash -c`. **Bash must be installed
 and `bash.exe` must be available on `PATH`**, including when starting Hanoi from
 PowerShell or Command Prompt. PowerShell alone does not provide Bash.
 
@@ -924,7 +929,7 @@ OPENAI_API_KEY=... OPENAI_MODEL=... OPENAI_BASE_URL=https://host/v1/chat/complet
 Hanoi-level file-access restrictions. Read [Security and Cyber Gym usage](#security-and-cyber-gym-usage)
 before enabling access to sensitive files or systems.
 
-`hanoi` now sends an OpenAI-compatible `bash` tool with each request. If the model decides to call it, the command is executed locally via `bash -lc`, and the tool result is sent back to the model as a follow-up tool message.
+`hanoi` sends an OpenAI-compatible `bash` tool with each request. Commands run locally via `bash -c`, inheriting Hanoi's environment without rerunning login profiles. The tool result is sent back to the model as a follow-up tool message.
 
 Tool calling works in normal CLI mode, with `-stream`, and in the TUI. Streamed
 tool-call fragments are assembled before execution, including multiple calls in
@@ -935,7 +940,8 @@ Bash commands run in `/tmp/hanoi` by default (`os.TempDir()/hanoi` on other
 platforms or when `TMPDIR` is set). The directory is created with `0700`
 permissions. Configuration and conversation memory still use the launch directory.
 
-Bash commands have a 30-second timeout. On Linux and macOS, a timeout stops the
+Bash commands default to 30 seconds. The tool accepts an optional `timeout`
+in milliseconds (1–600000), bounded by the enclosing task. On Linux and macOS, a timeout stops the
 whole command process group, including pipelines. The TUI status distinguishes
 waiting for the model, receiving a response, and running a tool. Tool start/end
 times are recorded with `-log`. The Bash tool description includes the working

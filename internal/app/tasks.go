@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -24,10 +25,38 @@ func taskTool() tool {
 	}}
 }
 
-func runTask(cfg config, call toolCall) (string, error) {
+func (cfg config) taskTimeout() time.Duration {
+	ms := cfg.SelectedModel().Timeout
+	if ms <= 0 {
+		ms = cfg.Providers[cfg.Provider].Options.Timeout
+	}
+	if ms <= 0 || int64(ms) > int64((1<<63-1)/time.Millisecond) {
+		return 5 * time.Minute
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func runTask(cfg config, call toolCall) (text string, err error) {
 	var args struct {
 		Description string `json:"description"`
 		Prompt      string `json:"prompt"`
+	}
+	if cfg.OnTask != nil {
+		defer func() {
+			update := taskUpdate{ID: call.ID, Description: args.Description, Status: "done"}
+			if update.Description == "" {
+				update.Description = call.ID
+			}
+			if err != nil {
+				update.Status, update.Reason = "failed", err.Error()
+				if errors.Is(err, context.DeadlineExceeded) {
+					update.Status = "timeout"
+				} else if errors.Is(err, context.Canceled) {
+					update.Status = "cancelled"
+				}
+			}
+			cfg.OnTask(update)
+		}()
 	}
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 		return "", fmt.Errorf("decode task: %w", err)
@@ -47,37 +76,20 @@ func runTask(cfg config, call toolCall) (string, error) {
 	child.Subagent = true
 	child.OnStatus = nil // Child status must not overwrite the parent's tool status.
 	child.OnTrace = nil  // Keep child trace events out of the parent's live timeline.
-	var childUsage []usageEvent
-	child.OnUsage = func(usage usageEvent) {
-		// A subagent's prompt is independent of the parent's context window.
-		usage.Child = true
-		childUsage = append(childUsage, usage)
-	}
 	// Each child has its own trace run; all runs share the recorder safely.
 	child.traceRun = nil
-	ctx, cancel := context.WithTimeout(cfg.context(), 5*time.Minute)
+	budget := cfg.taskTimeout()
+	ctx, cancel := context.WithTimeout(cfg.context(), budget)
 	defer cancel()
 	child.Context = ctx
-	text, err := sendChat(child, []message{{Role: "user", Content: args.Prompt}}, false)
-	for _, usage := range childUsage {
-		if cfg.OnUsage != nil {
-			cfg.OnUsage(usage)
-		}
-	}
-	status := "done"
-	reason := ""
+	text, err = sendChat(child, []message{{Role: "user", Content: args.Prompt}}, false)
 	if err != nil {
-		status = "failed"
-		reason = err.Error()
-	}
-	if cfg.context().Err() != nil {
-		status = "cancelled"
-		reason = cfg.context().Err().Error()
-	} else if ctx.Err() == context.DeadlineExceeded {
-		status, reason = "failed", "subagent timed out after 5 minutes"
-	}
-	if cfg.OnTask != nil {
-		cfg.OnTask(taskUpdate{ID: call.ID, Description: args.Description, Status: status, Reason: reason})
+		if parentErr := cfg.context().Err(); parentErr != nil {
+			return text, parentErr
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return text, fmt.Errorf("subagent timed out after %s: %w", budget, ctx.Err())
+		}
 	}
 	return text, err
 }
@@ -88,6 +100,21 @@ func executeParallelTasks(calls []toolCall, cfg config) ([]message, error) {
 	var wg sync.WaitGroup
 	var firstErr error
 	var mu sync.Mutex
+	// The CLI accumulates usage directly; callbacks also run on worker goroutines.
+	if report := cfg.OnUsage; report != nil {
+		cfg.OnUsage = func(e usageEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			report(e)
+		}
+	}
+	if report := cfg.OnTask; report != nil {
+		cfg.OnTask = func(e taskUpdate) {
+			mu.Lock()
+			defer mu.Unlock()
+			report(e)
+		}
+	}
 	for i, call := range calls {
 		if cfg.OnTask != nil {
 			var args struct {
@@ -103,14 +130,6 @@ func executeParallelTasks(calls []toolCall, cfg config) ([]message, error) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-cfg.context().Done():
-				if cfg.OnTask != nil {
-					var args struct {
-						Description string `json:"description"`
-					}
-					_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-					cfg.OnTask(taskUpdate{ID: call.ID, Description: args.Description, Status: "cancelled", Reason: cfg.context().Err().Error()})
-				}
-				return
 			}
 			messages, err := executeToolCalls([]toolCall{call}, cfg)
 			mu.Lock()
