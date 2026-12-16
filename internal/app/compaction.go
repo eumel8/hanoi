@@ -145,6 +145,7 @@ func compactMessages(cfg config, messages []message) ([]message, error) {
 	}
 	child := cfg
 	child.DisableTools = true
+	child.Subagent = true // Bill the summary without replacing the main prompt count.
 	child.OnStatus = nil
 	child.traceRun = nil
 	// Do not inject a second copy of project instructions into the summary call.

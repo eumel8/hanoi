@@ -567,6 +567,8 @@ func (m *mcpManager) fetchOAuthCode(ctx context.Context, name, redirectURI, auth
 	if err != nil {
 		return nil, &mcpOAuthLocalError{fmt.Sprintf("cannot listen on OAuth callback %s: %v", redirect.Host, err)}
 	}
+	// Cancellation can precede Serve registering the listener with the server.
+	defer listener.Close()
 	type outcome struct {
 		result *auth.AuthorizationResult
 		err    error

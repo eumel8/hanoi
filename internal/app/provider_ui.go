@@ -86,6 +86,7 @@ func (m tuiModel) updateProviderMenu(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cfg, m.err, m.providersOpen = cfg, "", false
+		m.resizeChat()
 	}
 	return m, nil
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -225,6 +226,32 @@ func TestSubtaskCancellationShowsReason(t *testing.T) {
 	_, _ = runTask(cfg, call)
 	if len(updates) != 2 || updates[1].Status != "cancelled" || updates[1].Reason == "" {
 		t.Fatalf("expected cancellation cause: %+v", updates)
+	}
+}
+
+func TestTaskDeadlineAndValidationStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	cfg := pricedTestConfig(server.URL)
+	p := cfg.Providers["test"]
+	p.Options.Timeout = 600000
+	cfg.Providers["test"] = p
+	if cfg.taskTimeout() != 10*time.Minute {
+		t.Fatal("provider budget ignored")
+	}
+	p.Models["demo"] = appconfig.Model{Timeout: 50}
+	var last taskUpdate
+	cfg.OnTask = func(u taskUpdate) { last = u }
+	call := mkCall("task", `{"description":"slow","prompt":"wait"}`)
+	if _, err := runTask(cfg, call); !errors.Is(err, context.DeadlineExceeded) || last.Status != "timeout" || !strings.Contains(last.Reason, "50ms") {
+		t.Fatalf("deadline: %v %+v", err, last)
+	}
+	call.Function.Arguments = `{}`
+	if _, err := runTask(cfg, call); err == nil || last.Status != "failed" {
+		t.Fatalf("invalid task left queued: %v %+v", err, last)
 	}
 }
 

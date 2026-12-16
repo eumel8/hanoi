@@ -23,7 +23,7 @@ func TestCopilotModelDiscovery(t *testing.T) {
 			t.Error("incorrect catalog request")
 		}
 		io.WriteString(w, `{"data":[
-			{"id":"new-model","name":"New Model","model_picker_enabled":true,"supported_endpoints":["/responses"],"capabilities":{"type":"chat","supports":{"tool_calls":true}}},
+			{"id":"new-model","name":"New Model","model_picker_enabled":true,"supported_endpoints":["/responses"],"capabilities":{"type":"chat","limits":{"max_context_window_tokens":128000},"supports":{"tool_calls":true}}},
 			{"id":"gpt-6-chat","name":"Chat Model","supported_endpoints":["/chat/completions"]},
 			{"id":"disabled","policy":{"state":"disabled"}},
 			{"id":"hidden","model_picker_enabled":false},
@@ -46,6 +46,9 @@ func TestCopilotModelDiscovery(t *testing.T) {
 		t.Fatal("unavailable model retained")
 	}
 	selected, err := cfg.selectModel("github-copilot/alias")
+	if selected.SelectedModel().ContextWindow != 128000 {
+		t.Fatal("lost discovered context window on alias")
+	}
 	if err != nil || selected.Model != "new-model" || !strings.Contains(selected.BaseURL, "/v1/responses?api-version=test") {
 		t.Fatalf("alias routing=%s %v", selected.BaseURL, err)
 	}
@@ -58,6 +61,14 @@ func TestCopilotModelDiscovery(t *testing.T) {
 	}
 	if len(provider.Models) != 2 {
 		t.Fatal("mutated original configuration")
+	}
+	alias := provider.Models["alias"]
+	alias.ContextWindow = 64000
+	provider.Models["alias"] = alias
+	local := config{Config: appconfig.Config{Providers: map[string]appconfig.Provider{"github-copilot": provider}}}
+	refreshed := local.withDiscoveredModels(models).withDiscoveredModels(models)
+	if refreshed.Providers["github-copilot"].Models["alias"].ContextWindow != 64000 {
+		t.Fatal("catalog refresh discarded configured context limit")
 	}
 }
 

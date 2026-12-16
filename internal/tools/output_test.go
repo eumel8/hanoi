@@ -106,6 +106,17 @@ func TestBashToolTimeout(t *testing.T) {
 	}
 }
 
+func TestBashNonLoginAndTimeoutOverride(t *testing.T) {
+	output, err := RunBash(`{"command":"shopt -q login_shell && exit 1; printf clean"}`)
+	if err != nil || output != "clean" {
+		t.Fatalf("unexpected shell output: %q %v", output, err)
+	}
+	_, err = RunBash(`{"command":"sleep 2","timeout":50}`)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command-specific timeout ignored: %v", err)
+	}
+}
+
 func TestBashToolWorkingDirectory(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("TMP", os.Getenv("TMPDIR"))

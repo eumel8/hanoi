@@ -63,7 +63,11 @@ func discoverCopilotModels(ctx context.Context, cfg config) (map[string]appconfi
 				State string `json:"state"`
 			} `json:"policy"`
 			Capabilities struct {
-				Type     string `json:"type"`
+				Type   string `json:"type"`
+				Limits struct {
+					Context int `json:"max_context_window_tokens"`
+					Prompt  int `json:"max_prompt_tokens"`
+				} `json:"limits"`
 				Supports struct {
 					Tools *bool `json:"tool_calls"`
 				} `json:"supports"`
@@ -91,7 +95,11 @@ func discoverCopilotModels(ctx context.Context, cfg config) (map[string]appconfi
 		if len(remote.Endpoints) > 0 && endpoint == "" {
 			continue
 		}
-		models[remote.ID] = appconfig.Model{Name: remote.Name, Endpoint: endpoint}
+		window := remote.Capabilities.Limits.Context
+		if window <= 0 {
+			window = remote.Capabilities.Limits.Prompt
+		}
+		models[remote.ID] = appconfig.Model{Name: remote.Name, Endpoint: endpoint, ContextWindow: window, DiscoveredWindow: true}
 	}
 	if len(models) == 0 {
 		return nil, fmt.Errorf("Copilot returned no compatible, enabled tool-calling models")
@@ -107,9 +115,6 @@ func (cfg config) withDiscoveredModels(models map[string]appconfig.Model) config
 	provider := providers["github-copilot"]
 	merged := make(map[string]appconfig.Model, len(models))
 	for id, model := range models {
-		if local, ok := provider.Models[id]; ok {
-			model.ContextWindow, model.Cost = local.ContextWindow, local.Cost
-		}
 		merged[id] = model
 	}
 	for alias, local := range provider.Models {
@@ -119,7 +124,11 @@ func (cfg config) withDiscoveredModels(models map[string]appconfig.Model) config
 		}
 		if remote, ok := models[id]; ok {
 			remote.ID = local.ID
-			remote.ContextWindow, remote.Cost = local.ContextWindow, local.Cost
+			if local.ContextWindow > 0 && !local.DiscoveredWindow {
+				remote.ContextWindow = local.ContextWindow
+				remote.DiscoveredWindow = false
+			}
+			remote.Cost, remote.Timeout = local.Cost, local.Timeout
 			if local.Name != "" {
 				remote.Name = local.Name
 			}

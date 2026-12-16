@@ -14,14 +14,41 @@ import (
 )
 
 type Model struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Endpoint      string `json:"-"`             // Runtime endpoint advertised by model discovery.
-	ContextWindow int    `json:"contextWindow"` // Maximum context tokens, if known.
-	Cost          struct {
-		Input  float64 `json:"input"` // USD per million tokens.
-		Output float64 `json:"output"`
-	} `json:"cost"`
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Endpoint         string    `json:"-"`             // Runtime endpoint advertised by model discovery.
+	ContextWindow    int       `json:"contextWindow"` // Maximum context tokens, if known.
+	DiscoveredWindow bool      `json:"-"`
+	Timeout          int       `json:"timeout"` // Subagent budget in milliseconds.
+	Cost             ModelCost `json:"cost"`
+}
+
+type ModelCost struct {
+	Input       float64  `json:"input"` // USD per million tokens.
+	Output      float64  `json:"output"`
+	CachedInput *float64 `json:"cachedInput,omitempty"`
+	Configured  bool     `json:"-"`
+}
+
+// Explicit zero rates (e.g. local inference) differ from missing prices.
+func (c *ModelCost) UnmarshalJSON(data []byte) error {
+	var rates struct {
+		Input       *float64 `json:"input"`
+		Output      *float64 `json:"output"`
+		CachedInput *float64 `json:"cachedInput"`
+	}
+	if err := json.Unmarshal(data, &rates); err != nil {
+		return err
+	}
+	*c = ModelCost{}
+	if rates.Input == nil || rates.Output == nil {
+		return nil
+	}
+	if *rates.Input < 0 || *rates.Output < 0 || (rates.CachedInput != nil && *rates.CachedInput < 0) {
+		return fmt.Errorf("model token costs cannot be negative")
+	}
+	*c = ModelCost{Input: *rates.Input, Output: *rates.Output, CachedInput: rates.CachedInput, Configured: true}
+	return nil
 }
 
 var ErrMissingAPIKey = errors.New("OPENAI_API_KEY is not set")
@@ -31,6 +58,7 @@ type Provider struct {
 	NPM     string `json:"npm"`
 	Options struct {
 		BaseURL string            `json:"baseURL"`
+		Timeout int               `json:"timeout"`
 		APIKey  string            `json:"apiKey"`
 		Headers map[string]string `json:"headers"`
 	} `json:"options"`
